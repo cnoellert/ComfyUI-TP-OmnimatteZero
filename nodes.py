@@ -4,6 +4,7 @@ import scipy.ndimage
 import torch.nn.functional as F
 import os
 import sys
+import time
 import folder_paths  # ComfyUI internal path manager
 from .omnimatte_impl import (
     OmnimatteZeroPipeline, MyAutoencoderKLLTXVideo,
@@ -39,6 +40,68 @@ def _get_safe_dtype(requested_dtype):
 
 def _is_mps():
     return _get_best_device().type == "mps"
+
+
+def _get_physical_memory_gb():
+    """Get total physical memory in GB. Works on macOS and Linux."""
+    try:
+        import psutil
+        return psutil.virtual_memory().total / (1024 ** 3)
+    except ImportError:
+        pass
+    try:
+        # macOS fallback
+        import subprocess
+        result = subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True)
+        if result.returncode == 0:
+            return int(result.stdout.strip()) / (1024 ** 3)
+    except Exception:
+        pass
+    return None
+
+
+def _estimate_memory_gb(num_frames, height, width, dtype):
+    """
+    Estimate peak memory usage for OmnimatteZero pipeline.
+
+    Major consumers:
+    - Transformer weights: ~12GB (fp16)
+    - VAE weights: ~0.5GB (float32 ≈ 1GB)
+    - Latent tensors (multiple copies during denoising): scales with resolution/frames
+    - VAE decode buffer: scales with resolution/frames
+    - Attention maps during extraction: scales quadratically with token count
+
+    This is a conservative estimate — actual usage may be higher due to
+    PyTorch allocator overhead and intermediate computation buffers.
+    """
+    bytes_per_param = 2 if dtype in (torch.float16, torch.bfloat16) else 4
+
+    # Base model weights (approximate)
+    model_gb = 12.0 * (bytes_per_param / 2)  # ~12GB at fp16
+
+    # Latent dimensions
+    latent_frames = (num_frames - 1) // 8 + 1
+    latent_h = height // 32
+    latent_w = width // 32
+
+    # Latent tensor size (128 channels, need ~4 copies during denoising)
+    latent_elements = 128 * latent_frames * latent_h * latent_w
+    latent_gb = (latent_elements * bytes_per_param * 4) / (1024 ** 3)
+
+    # VAE decode buffer (3 channels, full resolution, float32)
+    vae_decode_gb = (3 * num_frames * height * width * 4) / (1024 ** 3)
+
+    # Attention maps (token_count^2 * heads * bytes, estimated)
+    token_count = latent_frames * latent_h * latent_w
+    # Only a rough estimate — actual depends on patch size and layer count
+    attn_gb = (token_count * token_count * 2 * 4) / (1024 ** 3)  # single layer
+    attn_gb = min(attn_gb, 20.0)  # cap estimate to avoid absurd numbers
+
+    total = model_gb + latent_gb + vae_decode_gb + attn_gb
+    # Add 30% overhead for PyTorch allocator, intermediates, OS
+    total *= 1.3
+
+    return round(total, 1)
 
 
 def get_device(pipe):
@@ -152,6 +215,14 @@ class OmnimatteLoader:
                     "default": True,
                     "tooltip": "Force VAE to float32 (recommended on Apple Silicon; avoids slow_conv3d errors on some GPUs)."
                 }),
+                "compile_transformer": ("BOOLEAN", {
+                    "default": False,
+                    "tooltip": "Use torch.compile() on the transformer for potential speedup. Experimental on MPS — may error on some ops. Has no effect on CPU."
+                }),
+                "channels_last": ("BOOLEAN", {
+                    "default": False,
+                    "tooltip": "Use channels-last memory format. Can improve MPS/Metal performance (~10-20%). Experimental with 5D video tensors."
+                }),
             },
             "optional": {
                 "cache_dir": ("STRING", {"default": "", "tooltip": "Optional: Override download path manually."}),
@@ -162,7 +233,7 @@ class OmnimatteLoader:
     FUNCTION = "load"
     CATEGORY = "OmnimatteZero"
 
-    def load(self, model_id, precision, download_location, vae_tiling, vae_slicing, cpu_offload, vae_float32, cache_dir=""):
+    def load(self, model_id, precision, download_location, vae_tiling, vae_slicing, cpu_offload, vae_float32, compile_transformer, channels_last, cache_dir=""):
         # Resolve dtype — guard against bfloat16 on unsupported MPS devices
         requested_dtype = torch.bfloat16 if precision == "bf16" else torch.float16
         dtype = _get_safe_dtype(requested_dtype)
@@ -246,6 +317,28 @@ class OmnimatteLoader:
             # CPU fallback
             pipe.to(device)
             print("[OmnimatteZero] Running on CPU (this will be slow)")
+
+        # --- Channels-last memory format ---
+        # Metal shaders on MPS are optimized for NHWC layout.
+        # This can give 10-20% speedup on compatible layers.
+        if channels_last and device.type in ("mps", "cuda"):
+            try:
+                pipe.transformer = pipe.transformer.to(memory_format=torch.channels_last)
+                print("[OmnimatteZero] Transformer set to channels-last memory format")
+            except Exception as e:
+                print(f"[OmnimatteZero] channels_last not supported on transformer: {e}")
+
+        # --- torch.compile() ---
+        # Fuses operations for potential speedup.  Experimental on MPS.
+        if compile_transformer and device.type != "cpu":
+            try:
+                compile_start = time.time()
+                pipe.transformer = torch.compile(pipe.transformer, mode="reduce-overhead")
+                compile_time = time.time() - compile_start
+                print(f"[OmnimatteZero] Transformer compiled with torch.compile ({compile_time:.1f}s)")
+                print("[OmnimatteZero] NOTE: First inference will be slower due to compilation warmup")
+            except Exception as e:
+                print(f"[OmnimatteZero] torch.compile failed (non-fatal, running uncompiled): {e}")
 
         print("[OmnimatteZero] Pipeline ready")
         return (pipe, custom_vae)
@@ -433,6 +526,21 @@ class OmnimatteObjectRemoval:
         target_w = vid_in.shape[4]
 
         print(f"[OmnimatteZero] Object removal: {target_f} frames @ {target_w}x{target_h}, {steps} steps")
+
+        # Memory estimation and warning
+        est_gb = _estimate_memory_gb(target_f, target_h, target_w, pipe.dtype)
+        phys_gb = _get_physical_memory_gb()
+        if phys_gb:
+            usage_pct = (est_gb / phys_gb) * 100
+            print(f"[OmnimatteZero] Estimated memory: ~{est_gb}GB / {phys_gb:.0f}GB physical ({usage_pct:.0f}%)")
+            if est_gb > phys_gb * 0.85:
+                print(f"[OmnimatteZero] ⚠️  WARNING: Estimated usage exceeds 85% of physical RAM!")
+                print(f"[OmnimatteZero] ⚠️  This may cause silent corruption on MPS. Consider:")
+                print(f"[OmnimatteZero] ⚠️  - Reducing frame count (current: {target_f})")
+                print(f"[OmnimatteZero] ⚠️  - Reducing resolution (current: {target_w}x{target_h})")
+                print(f"[OmnimatteZero] ⚠️  - Enabling vae_slicing in the loader")
+        else:
+            print(f"[OmnimatteZero] Estimated memory: ~{est_gb}GB (could not detect physical RAM)")
 
         # 2. Prepare mask — align to same dimensions
         mask_in = total_mask.to(device, dtype=vae_dtype)

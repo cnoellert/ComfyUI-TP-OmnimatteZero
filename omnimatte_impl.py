@@ -2,6 +2,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import math
+import time
 from typing import Optional, List, Tuple, Union, Dict, Any
 from contextlib import contextmanager
 
@@ -305,10 +306,13 @@ class OmnimatteZeroPipeline(LTXConditionPipeline):
             video_coords = torch.cat([video_coords, video_coords], dim=0)
 
         # 5. Denoising loop
+        denoise_start = time.time()
+        step_times = []
         with self.progress_bar(total=num_inference_steps) as progress_bar:
             for i, t in enumerate(timesteps):
                 if self.interrupt:
                     continue
+                step_start = time.time()
                 self._current_timestep = t
 
                 if image_cond_noise_scale > 0 and init_latents is not None:
@@ -357,10 +361,26 @@ class OmnimatteZeroPipeline(LTXConditionPipeline):
                 else:
                     latents = denoised_latents
 
+                # Sync MPS before timing (ensures GPU work is complete)
+                if _is_mps(device):
+                    torch.mps.synchronize()
+                step_time = time.time() - step_start
+                step_times.append(step_time)
+
                 if i == len(timesteps) - 1 or (
                     (i + 1) > num_warmup_steps and (i + 1) % self.scheduler.order == 0
                 ):
                     progress_bar.update()
+
+        # Report timing
+        denoise_total = time.time() - denoise_start
+        if step_times:
+            avg_step = sum(step_times) / len(step_times)
+            first_step = step_times[0]
+            last_step = step_times[-1] if len(step_times) > 1 else first_step
+            print(f"[OmnimatteZero] Denoising: {denoise_total:.1f}s total | "
+                  f"{avg_step:.2f}s/step avg | "
+                  f"first: {first_step:.2f}s | last: {last_step:.2f}s")
 
         if is_conditioning:
             latents = latents[:, extra_conditioning_num_latents:]
@@ -399,7 +419,13 @@ class OmnimatteZeroPipeline(LTXConditionPipeline):
             dns = torch.tensor(decode_noise_scale, device=device, dtype=latents.dtype)[:, None, None, None, None]
             latents = (1 - dns) * latents + dns * noise
 
+        decode_start = time.time()
         video = self.vae.decode(latents, decode_ts, return_dict=False)[0]
+        if _is_mps(device):
+            torch.mps.synchronize()
+        decode_time = time.time() - decode_start
+        print(f"[OmnimatteZero] VAE decode: {decode_time:.1f}s")
+
         video = self.video_processor.postprocess_video(video, output_type=output_type)
 
         # MPS: flush the command buffer and free cached memory after decode

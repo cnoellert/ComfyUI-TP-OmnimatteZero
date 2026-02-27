@@ -20,6 +20,8 @@ This fork adds Apple Silicon support via PyTorch's MPS (Metal Performance Shader
 | **cpu_offload** | Either | Ignored on MPS. Apple's unified memory architecture means there is no separate VRAM to offload from — the setting has no effect. |
 | **vae_tiling** | `False` | Use if needed for very high resolution. |
 | **vae_slicing** | `False` | Use if needed for long sequences. |
+| **compile_transformer** | `False` | Experimental. May speed up denoising 15-30% after warmup. Set to False if errors occur. |
+| **channels_last** | `False` | Experimental. May improve Metal shader performance 10-20%. |
 
 ## VRAM / Memory
 
@@ -36,6 +38,8 @@ This is one of the primary use cases for the MPS port — models that are too la
 - **Generator device**: Random number generation uses CPU generator with tensors moved to MPS, avoiding MPS Generator reliability issues in some PyTorch versions
 - **Attention extraction**: Float32 upcast for softmax stability on large sequence lengths
 - **Memory management**: `torch.mps.synchronize()` + `torch.mps.empty_cache()` after heavy operations
+- **Memory estimation**: Before processing, estimates peak memory usage and warns if it exceeds 85% of physical RAM — prevents silent corruption from swap pressure
+- **Performance timing**: Reports per-step denoising time and VAE decode time to console
 
 ### Not available on MPS
 - xformers (CUDA-only)
@@ -44,6 +48,33 @@ This is one of the primary use cases for the MPS port — models that are too la
 - Triton kernels (CUDA-only)
 
 PyTorch's built-in `scaled_dot_product_attention` handles attention on MPS using Metal shaders.
+
+## Optimization Options (Experimental)
+
+The loader includes two experimental performance options for MPS:
+
+### `compile_transformer`
+Uses `torch.compile()` to fuse operations in the transformer forward pass. On MPS, this uses the `inductor` backend to generate optimized Metal shader kernels.
+
+- **First run will be significantly slower** due to compilation warmup
+- Subsequent runs may be 15-30% faster
+- Set to `False` if you encounter errors — not all ops are supported
+- Has no effect on CPU
+
+### `channels_last`
+Switches the transformer to NHWC memory layout. Apple's Metal shaders are optimized for this format.
+
+- May give 10-20% speedup on compatible layers
+- Experimental with 5D video tensors — may not apply cleanly
+- Set to `False` if you see errors or quality changes
+
+### Performance Timing
+The denoising loop now reports per-step timing:
+```
+[OmnimatteZero] Denoising: 245.3s total | 8.18s/step avg | first: 12.4s | last: 7.9s
+[OmnimatteZero] VAE decode: 3.2s
+```
+Use this to compare performance between runs with different settings.
 
 ## Known Limitations
 
